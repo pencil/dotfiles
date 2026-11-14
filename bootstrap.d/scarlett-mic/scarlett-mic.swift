@@ -185,6 +185,13 @@ final class Forwarder {
         // reporting a wedged device. Backoff keeps repeated failures from
         // monopolizing the audio daemons while the device stack recovers.
         let delays: [TimeInterval] = [5, 15, 30, 60]
+        // Some Core Audio states never clear inside the process: an aggregate
+        // whose destroy failed keeps living until its owner exits. Exiting lets
+        // launchd (KeepAlive) start a fresh process, which recovers from those.
+        if startFailures > delays.count {
+          log("\(startFailures) consecutive start failures, exiting for launchd to relaunch")
+          exit(1)
+        }
         let delay = delays[min(startFailures - 1, delays.count - 1)]
         nextStartAttempt = Date().addingTimeInterval(delay)
         log("retrying in \(Int(delay)) s")
@@ -196,7 +203,9 @@ final class Forwarder {
     let inputUID = string(inputDevice, kAudioDevicePropertyDeviceUID)
     let outputUID = string(outputDevice, kAudioDevicePropertyDeviceUID)
     let composition: [String: Any] = [
-      kAudioAggregateDeviceUIDKey as String: "com.local.scarlett-mic",
+      // A unique UID per attempt, so an aggregate that failed to be destroyed
+      // cannot block the creation of its replacement.
+      kAudioAggregateDeviceUIDKey as String: "com.local.scarlett-mic.\(UUID().uuidString)",
       kAudioAggregateDeviceNameKey as String: "scarlett-mic",
       kAudioAggregateDeviceIsPrivateKey as String: 1,
       kAudioAggregateDeviceMainSubDeviceKey as String: inputUID,
@@ -340,7 +349,8 @@ final class Forwarder {
       AudioDeviceStop(aggregate, proc)
       AudioDeviceDestroyIOProcID(aggregate, proc)
     }
-    AudioHardwareDestroyAggregateDevice(aggregate)
+    let status = AudioHardwareDestroyAggregateDevice(aggregate)
+    if status != noErr { log("aggregate device destroy failed: \(status)") }
     ioProc = nil
     aggregate = 0
     running = false
