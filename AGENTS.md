@@ -36,7 +36,7 @@
 - `./dotfiles` restows every package, then runs the executable setup steps under `bootstrap.d/`. It skips source-only directories and `*.zsh` snippets. The agent-config step merges its portable fragments into their local files without deleting keys that are absent from the fragments. Idempotent; safe to rerun.
 - On Linux the bootstrap steps install system packages, so `./dotfiles` can prompt for a sudo password on a fresh machine. Once everything is present the steps make no apt calls at all.
 - `./dotfiles --clean` is a one-shot migration aid: only needed the first time on a machine that still has symlinks from the previous (Ruby) script. After that, plain `./dotfiles` is all you need.
-- `brew bundle --file=~/.Brewfile` installs or updates formulae, casks, and App Store apps; run `brew bundle cleanup --file=~/.Brewfile` before pruning.
+- `brew bundle --global` installs or updates formulae, casks, and App Store apps from `~/.Brewfile`; run `brew bundle cleanup --global` before pruning.
 - `nvim --headless "+Lazy! sync" "+qa"` keeps Lua plugin declarations and the lock file aligned after editing `nvim/.config/nvim/`. The `!` makes the command wait; without it `+qa` can quit before the sync finishes.
 - `bootstrap.d/nvim-plugins.sh` moves the installed plugins on other machines to the pulled `lazy-lock.json` and deletes plugins that left the spec. It runs only when the lockfile hash differs from the last clean restore (stored under `~/.local/state/dotfiles/`), and it exits non-zero, with the lockfile put back, if any plugin did not reach its locked commit.
 - `zsh -n path/to/file.zsh` quickly parses shell scripts for syntax errors before sourcing them in a login shell.

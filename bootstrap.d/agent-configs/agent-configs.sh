@@ -17,11 +17,11 @@ codex_dst="$HOME/.codex/config.toml"
 codex_legacy_src="$repo_root/codex/.codex/config.toml"
 
 command -v jq >/dev/null || {
-  echo "jq is required to merge Claude settings; run \`brew bundle\` first." >&2
+  echo "jq is required to merge Claude settings; run \`brew bundle --global\` first." >&2
   exit 1
 }
 if ! command -v python3 >/dev/null || ! python3 -c 'import tomllib' 2>/dev/null; then
-  echo "Python 3.11 or later is required to merge Codex settings; run \`brew bundle\` first." >&2
+  echo "Python 3.11 or later is required to merge Codex settings; run \`brew bundle --global\` first." >&2
   exit 1
 fi
 
