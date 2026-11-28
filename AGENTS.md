@@ -38,6 +38,7 @@
 - `./dotfiles --clean` is a one-shot migration aid: only needed the first time on a machine that still has symlinks from the previous (Ruby) script. After that, plain `./dotfiles` is all you need.
 - `brew bundle --file=~/.Brewfile` installs or updates formulae, casks, and App Store apps; run `brew bundle cleanup --file=~/.Brewfile` before pruning.
 - `nvim --headless "+Lazy! sync" "+qa"` keeps Lua plugin declarations and the lock file aligned after editing `nvim/.config/nvim/`. The `!` makes the command wait; without it `+qa` can quit before the sync finishes.
+- `bootstrap.d/nvim-plugins.sh` moves the installed plugins on other machines to the pulled `lazy-lock.json` and deletes plugins that left the spec. It runs only when the lockfile hash differs from the last clean restore (stored under `~/.local/state/dotfiles/`), and it exits non-zero, with the lockfile put back, if any plugin did not reach its locked commit.
 - `zsh -n path/to/file.zsh` quickly parses shell scripts for syntax errors before sourcing them in a login shell.
 
 ## Coding Style & Naming Conventions
