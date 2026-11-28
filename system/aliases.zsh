@@ -9,3 +9,6 @@ alias dotfiles="\$DOTFILES/dotfiles"
 # development
 alias jsc='/System/Library/Frameworks/JavaScriptCore.framework/Versions/Current/Helpers/jsc'
 alias history='history 1'
+
+# media
+alias id3tool='echo "id3tool is no longer in Homebrew; use id3v2 instead (id3v2 --help)." >&2; false'
