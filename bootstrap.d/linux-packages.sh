@@ -13,7 +13,7 @@ set -euo pipefail
 command -v apt-get >/dev/null || exit 0
 
 # fd and fzf carry different package names here than the Homebrew formulae.
-packages=(curl fd-find fzf git gnupg jq neovim ripgrep stow zsh)
+packages=(curl fd-find fzf git gnupg jq neovim ripgrep shellcheck stow zsh)
 
 # Only touch apt when something is actually absent, so a rerun costs nothing.
 apt_install() {
