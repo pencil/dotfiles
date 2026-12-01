@@ -27,6 +27,15 @@
 // Readers started later are unaffected, so the forwarder briefly opens a fresh
 // one every few seconds and rebuilds its IO when its own input is far quieter.
 //
+// Why the sleep handling: the Scarlett sits behind USB hubs, and Power Nap
+// wakes the Mac in the dark every few minutes. An IO start that reaches the
+// USB audio driver before the bus is up (usbaudiod logs "Unable to enqueue IO",
+// 0xe00002f0) can leave the Scarlett's stream broken until the device
+// re-enumerates: every start by any app then fails with error 35 while
+// coreaudiod loops on config changes. So all IO stops before the system
+// sleeps and starts again only after a full wake; dark wakes post no
+// NSWorkspace wake notification, so they never touch the devices.
+//
 // The menu bar icon is outline while quiet, filled while Input 1 carries voice,
 // slashed while paused, and badged when a device is missing. Its menu shows
 // input meters, the latest duck check, and IO and restart stats. Pause writes
@@ -46,6 +55,16 @@ func log(_ message: String) {
   f.dateFormat = "yyyy-MM-dd HH:mm:ss"
   print("\(f.string(from: Date())) \(message)")
   fflush(stdout)
+}
+
+/// Shows a macOS notification through osascript, because an executable
+/// outside an app bundle cannot use UNUserNotificationCenter.
+func notify(_ message: String) {
+  let script = Process()
+  script.executableURL = URL(fileURLWithPath: "/usr/bin/osascript")
+  script.arguments = ["-e", "on run argv", "-e", "display notification (item 1 of argv) with title \"scarlett-mic\"",
+                      "-e", "end run", message]
+  do { try script.run() } catch { log("notification failed: \(error)") }
 }
 
 func address(_ selector: AudioObjectPropertySelector, _ scope: AudioObjectPropertyScope = kAudioObjectPropertyScopeGlobal) -> AudioObjectPropertyAddress {
@@ -87,6 +106,12 @@ func device(named prefix: String) -> AudioObjectID? {
 /// device through a private aggregate device. All methods run on the main
 /// thread; the IO callback shares state with it only through atomics.
 final class Forwarder {
+  static let supervisorInterval: TimeInterval = 5
+  /// Two supervisor periods without a callback, so one late tick cannot trigger it.
+  static let stallTimeout: TimeInterval = 10
+  /// USB devices behind a hub can re-enumerate right after a wake.
+  static let wakeSettleDelay: TimeInterval = 5
+
   let inputPrefix: String
   let outputPrefix: String
   private(set) var running = false {
@@ -115,10 +140,20 @@ final class Forwarder {
   private var duckChecks = 0
   private var aggregate: AudioObjectID = 0
   private var ioProc: AudioDeviceIOProcID?
-  private var lastCount = 0
+  /// The callback count at the last time it was seen to advance, and when.
+  private var progressCount = 0
+  private var progressAt = Date()
+  private var lastSupervisedAt = Date.distantPast
   private var announcedWait = false
-  private var startFailures = 0
+  /// Failed starts and stalls since IO last made progress.
+  private var failures = 0
   private var nextStartAttempt = Date.distantPast
+  /// True between the system's will-sleep and its next full wake.
+  private(set) var asleep = false
+  /// True once retries have failed long enough that only re-enumerating the
+  /// device is likely to help.
+  private(set) var wedged = false
+  var onWedged: (() -> Void)?
   private(set) var missingDeviceNames: [String] = []
   /// Why the forwarder last stopped, so the next successful start counts as a
   /// restart for the menu; nil for the first start.
@@ -147,56 +182,107 @@ final class Forwarder {
     return frames > 0 ? Float((Double(sum) / 0x1p40 / Double(frames)).squareRoot()) : 0
   }
 
-  /// Starts when waiting and both devices exist, restarts after a stall, and
-  /// stops when a device vanished. `checkStall` is only true from the periodic
-  /// timer, because a tick right after start() would see no callbacks yet.
+  /// Starts when waiting, both devices exist and the retry delay has passed;
+  /// stops when a device vanished. Does nothing while the system sleeps.
+  /// `checkStall` is only true from the periodic supervisor timer, whose
+  /// spacing tells a stall apart from a suspended process.
   func tick(checkStall: Bool) {
+    guard !asleep else { return }
     missingDeviceNames = [inputPrefix, outputPrefix].filter { device(named: $0) == nil }
-    if running {
-      if !missingDeviceNames.isEmpty {
-        log("missing \(missingDeviceNames.joined(separator: " and "))")
+    if !missingDeviceNames.isEmpty {
+      // Re-enumeration is what clears a broken USB stream, so a device that
+      // comes back starts at once instead of waiting out the old backoff.
+      clearFailures()
+      if running {
         pendingReason = "device"
         stop()
-        return
       }
-      let count = callbacks.load(ordering: .relaxed)
-      if checkStall, count == lastCount {
-        log("IO stalled, restarting")
-        restart("stall")
+      if !announcedWait {
+        log("missing \(missingDeviceNames.joined(separator: " and "))")
+        announcedWait = true
       }
-      lastCount = count
-    } else if missingDeviceNames.isEmpty {
-      if Date() >= nextStartAttempt { _ = start() }
-    } else if !announcedWait {
-      log("missing \(missingDeviceNames.joined(separator: " and "))")
-      announcedWait = true
+    } else if running {
+      if checkStall { checkProgress() }
+    } else if Date() >= nextStartAttempt {
+      _ = start()
     }
+  }
+
+  /// Restarts the IO after `stallTimeout` without a callback. Timers do not
+  /// fire while the process is suspended, as in system sleep, so a late tick
+  /// says nothing about the IO and only begins a fresh window.
+  private func checkProgress() {
+    let now = Date()
+    let count = callbacks.load(ordering: .relaxed)
+    let late = now.timeIntervalSince(lastSupervisedAt) > 2 * Self.supervisorInterval
+    lastSupervisedAt = now
+    if count != progressCount {
+      if failures > 0 {
+        log("IO running")
+        clearFailures()
+      }
+      progressCount = count
+      progressAt = now
+      return
+    }
+    if late {
+      progressAt = now
+      return
+    }
+    guard now.timeIntervalSince(progressAt) >= Self.stallTimeout else { return }
+    log("IO stalled for \(Int(now.timeIntervalSince(progressAt))) s")
+    pendingReason = "stall"
+    stop()
+    recordFailure()
+  }
+
+  /// Spaces out the next start after a failed start or a stall. Each attempt
+  /// on a broken stream costs coreaudiod a config change, so after the last
+  /// step the stream counts as wedged and retries drop to every five minutes.
+  private func recordFailure() {
+    failures += 1
+    let delays: [TimeInterval] = [5, 15, 30, 60]
+    let delay = failures <= delays.count ? delays[failures - 1] : 300
+    if failures == delays.count + 1 {
+      wedged = true
+      log("\(failures) failed attempts in a row; \(inputPrefix) likely needs a replug")
+      onWedged?()
+    }
+    nextStartAttempt = Date().addingTimeInterval(delay)
+    log("retrying in \(Int(delay)) s")
+  }
+
+  private func clearFailures() {
+    failures = 0
+    wedged = false
+    nextStartAttempt = .distantPast
+  }
+
+  /// Stops all IO so the USB stream is idle while the system sleeps, and holds
+  /// off until `systemDidWake()`. The system delays sleep for a limited time
+  /// while a will-sleep observer runs.
+  func systemWillSleep() {
+    guard !asleep else { return }
+    asleep = true
+    log("system will sleep, stopping IO")
+    pendingReason = nil
+    stop()
+  }
+
+  /// Called on a full wake only; dark wakes post no wake notification.
+  func systemDidWake() {
+    guard asleep else { return }
+    asleep = false
+    clearFailures()
+    nextStartAttempt = Date().addingTimeInterval(Self.wakeSettleDelay)
+    log("system woke, starting in \(Int(Self.wakeSettleDelay)) s")
   }
 
   private func start() -> Bool {
     var succeeded = false
-    defer {
-      if succeeded {
-        startFailures = 0
-        nextStartAttempt = .distantPast
-      } else {
-        startFailures += 1
-        // AudioDeviceStart can keep Core Audio busy for several seconds before
-        // reporting a wedged device. Backoff keeps repeated failures from
-        // monopolizing the audio daemons while the device stack recovers.
-        let delays: [TimeInterval] = [5, 15, 30, 60]
-        // Some Core Audio states never clear inside the process: an aggregate
-        // whose destroy failed keeps living until its owner exits. Exiting lets
-        // launchd (KeepAlive) start a fresh process, which recovers from those.
-        if startFailures > delays.count {
-          log("\(startFailures) consecutive start failures, exiting for launchd to relaunch")
-          exit(1)
-        }
-        let delay = delays[min(startFailures - 1, delays.count - 1)]
-        nextStartAttempt = Date().addingTimeInterval(delay)
-        log("retrying in \(Int(delay)) s")
-      }
-    }
+    // Success clears nothing here: a start can succeed and still deliver no
+    // callbacks, so only progress seen by checkProgress() ends the backoff.
+    defer { if !succeeded { recordFailure() } }
     guard let inputDevice = device(named: inputPrefix), let outputDevice = device(named: outputPrefix) else { return false }
     inputName = string(inputDevice, kAudioObjectPropertyName)
     outputName = string(outputDevice, kAudioObjectPropertyName)
@@ -310,7 +396,8 @@ final class Forwarder {
     aggregate = agg
     ioProc = proc
     announcedWait = false
-    lastCount = callbacks.load(ordering: .relaxed)
+    progressCount = callbacks.load(ordering: .relaxed)
+    progressAt = Date()
 
     // The listener is destroyed with the aggregate.
     var overload = address(kAudioDeviceProcessorOverload)
@@ -328,7 +415,7 @@ final class Forwarder {
              latency(kAudioObjectPropertyScopeInput), latency(kAudioObjectPropertyScopeOutput), scarlettChannels, outChannels[outputIndex]),
     ]
     startedAt = Date()
-    callbacksAtStart = lastCount
+    callbacksAtStart = progressCount
     if let reason = pendingReason {
       let clock = DateFormatter()
       clock.dateFormat = "HH:mm"
@@ -598,10 +685,12 @@ final class StatusController: NSObject {
     let text: String
     if !forwarder.running {
       symbol = "mic.badge.xmark"
-      if forwarder.missingDeviceNames.isEmpty {
-        text = "Unable to start forwarding"
-      } else {
+      if !forwarder.missingDeviceNames.isEmpty {
         text = "Missing \(forwarder.missingDeviceNames.joined(separator: " and "))"
+      } else if forwarder.wedged {
+        text = "\(forwarder.inputPrefix) is not streaming; replug it"
+      } else {
+        text = "Unable to start forwarding"
       }
     } else if paused {
       symbol = "mic.slash.fill"
@@ -662,6 +751,9 @@ app.setActivationPolicy(.accessory)
 let forwarder = Forwarder(
   inputPrefix: CommandLine.arguments.count > 1 ? CommandLine.arguments[1] : "Scarlett Solo",
   outputPrefix: CommandLine.arguments.count > 2 ? CommandLine.arguments[2] : "VB-Cable")
+forwarder.onWedged = {
+  notify("\(forwarder.inputPrefix) is not streaming. Unplug it and plug it back in to restore the microphone.")
+}
 forwarder.tick(checkStall: false)
 let controller = StatusController(forwarder: forwarder)
 forwarder.onRunningChanged = { [weak controller] running in
@@ -669,13 +761,27 @@ forwarder.onRunningChanged = { [weak controller] running in
 }
 controller.forwardingStateDidChange(forwarder.running)
 
+let workspace = NSWorkspace.shared.notificationCenter
+workspace.addObserver(forName: NSWorkspace.willSleepNotification, object: nil, queue: .main) { _ in
+  forwarder.systemWillSleep()
+  controller.refresh()
+}
+// Some MacBooks miss didWake in some lid transitions; the screens waking is
+// the backup signal. Neither is posted for a dark wake.
+for name in [NSWorkspace.didWakeNotification, NSWorkspace.screensDidWakeNotification] {
+  workspace.addObserver(forName: name, object: nil, queue: .main) { _ in
+    forwarder.systemDidWake()
+    controller.refresh()
+  }
+}
+
 // A reconnected or removed device is handled within a second; the timer covers stalls.
 var deviceList = address(kAudioHardwarePropertyDevices)
 AudioObjectAddPropertyListenerBlock(AudioObjectID(kAudioObjectSystemObject), &deviceList, DispatchQueue.main) { _, _ in
   forwarder.tick(checkStall: false)
   controller.refresh()
 }
-let supervisor = Timer(timeInterval: 5, repeats: true) { _ in
+let supervisor = Timer(timeInterval: Forwarder.supervisorInterval, repeats: true) { _ in
   forwarder.tick(checkStall: true)
   controller.refresh()
 }
