@@ -34,7 +34,10 @@
 // re-enumerates: every start by any app then fails with error 35 while
 // coreaudiod loops on config changes. So all IO stops before the system
 // sleeps and starts again only after a full wake; dark wakes post no
-// NSWorkspace wake notification, so they never touch the devices.
+// NSWorkspace wake notification, so they never touch the devices. A wake that
+// falls back to a dark wake (a notification wake lights the screen for two
+// seconds) posts did-wake but no will-sleep, so every check also reads the
+// kernel's power capabilities, which lack audio in a dark wake.
 //
 // The menu bar icon is outline while quiet, filled while Input 1 carries voice,
 // slashed while paused, and badged when a device is missing. Its menu shows
@@ -46,6 +49,7 @@
 //   ffmpeg -f avfoundation -i ":VB-Cable" -t 5 -af astats -f null -
 import AppKit
 import CoreAudio
+import IOKit.pwr_mgt
 import Synchronization
 
 // MARK: CoreAudio helpers
@@ -65,6 +69,19 @@ func notify(_ message: String) {
   script.arguments = ["-e", "on run argv", "-e", "display notification (item 1 of argv) with title \"scarlett-mic\"",
                       "-e", "end run", message]
   do { try script.run() } catch { log("notification failed: \(error)") }
+}
+
+/// The kernel's power root. It rewrites its "System Capabilities" property
+/// (named in xnu's IOPMrootDomain.cpp, not in the SDK) after every wake and
+/// every switch between a full and a dark wake.
+let powerRoot = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("IOPMrootDomain"))
+
+/// False in a dark wake, which runs without the audio capability. True when
+/// the property cannot be read, so a change in macOS cannot stop forwarding.
+func systemHasAudio() -> Bool {
+  guard let property = IORegistryEntryCreateCFProperty(powerRoot, "System Capabilities" as CFString, kCFAllocatorDefault, 0),
+        let capabilities = property.takeRetainedValue() as? NSNumber else { return true }
+  return capabilities.intValue & Int(kIOPMSystemCapabilityAudio) != 0
 }
 
 func address(_ selector: AudioObjectPropertySelector, _ scope: AudioObjectPropertyScope = kAudioObjectPropertyScopeGlobal) -> AudioObjectPropertyAddress {
@@ -148,7 +165,8 @@ final class Forwarder {
   /// Failed starts and stalls since IO last made progress.
   private var failures = 0
   private var nextStartAttempt = Date.distantPast
-  /// True between the system's will-sleep and its next full wake.
+  /// True from the system's will-sleep, or from a dark wake seen without one,
+  /// until the next full wake.
   private(set) var asleep = false
   /// True once retries have failed long enough that only re-enumerating the
   /// device is likely to help.
@@ -183,11 +201,11 @@ final class Forwarder {
   }
 
   /// Starts when waiting, both devices exist and the retry delay has passed;
-  /// stops when a device vanished. Does nothing while the system sleeps.
+  /// stops when a device vanished. Does nothing outside a full wake.
   /// `checkStall` is only true from the periodic supervisor timer, whose
   /// spacing tells a stall apart from a suspended process.
   func tick(checkStall: Bool) {
-    guard !asleep else { return }
+    guard awake() else { return }
     missingDeviceNames = [inputPrefix, outputPrefix].filter { device(named: $0) == nil }
     if !missingDeviceNames.isEmpty {
       // Re-enumeration is what clears a broken USB stream, so a device that
@@ -267,6 +285,19 @@ final class Forwarder {
     log("system will sleep, stopping IO")
     pendingReason = nil
     stop()
+  }
+
+  /// False while the system sleeps or is in a dark wake. A dark wake reached
+  /// without a will-sleep leaves the devices as they are until the next full
+  /// wake, because a stop or start on the Scarlett before then can break it.
+  private func awake() -> Bool {
+    guard !asleep else { return false }
+    guard systemHasAudio() else {
+      asleep = true
+      log("dark wake without a sleep notice; waiting for a full wake")
+      return false
+    }
+    return true
   }
 
   /// Called on a full wake only; dark wakes post no wake notification.
@@ -449,7 +480,7 @@ final class Forwarder {
   /// so it restarts below a tenth (-20 dB). Room noise alone peaks well above
   /// the -60 dBFS floor, so this also works between words.
   func checkDuck() {
-    guard running else { return }
+    guard running, awake() else { return }
     duckChecks += 1
     if reference != nil {
       stopReference()
