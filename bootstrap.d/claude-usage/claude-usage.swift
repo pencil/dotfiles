@@ -1,0 +1,314 @@
+// claude-usage: a menu bar progress ring that shows how close the Claude plan
+// is to its usage limits, with every limit and its reset time in the menu.
+//
+// It reads the OAuth token that Claude Code keeps in the login keychain and
+// asks the endpoint behind claude.ai's usage page. The token is read through
+// /usr/bin/security because Claude Code reads it the same way, so that tool is
+// already on the keychain item's access list and there is no prompt.
+//
+// It never refreshes or writes the token: a refresh rotates the refresh token,
+// and a race with Claude Code would log Claude Code out. An expired token turns
+// the ring grey until Claude Code runs again and refreshes it.
+//
+// The ring fills to the higher of the session and the all-models weekly limit,
+// blue, orange from 80 % and red from 90 %. Model-scoped weekly limits show in
+// the menu only. Usage is fetched every 5 minutes and whenever the menu opens.
+// There is no Quit: launchd keeps the process alive, and ./dotfiles reloads it.
+//
+// The last good response is cached in ~/Library/Caches/claude-usage.json.
+//
+// Check: `claude-usage --print` fetches once, prints every limit and exits. It
+// does not touch the cache. test.sh runs it against a fixture.
+import AppKit
+
+struct Limit {
+  let kind: String
+  let title: String
+  let percent: Double
+  let resetsAt: Date?
+}
+
+enum FetchError: Error, CustomStringConvertible {
+  case noToken, expired, http(Int), badResponse
+
+  var description: String {
+    switch self {
+    case .noToken: "No Claude Code login in the keychain"
+    case .expired: "Token expired, run claude to refresh it"
+    case .http(let status): "Usage request failed (HTTP \(status))"
+    case .badResponse: "Unexpected usage response"
+    }
+  }
+}
+
+func log(_ message: String) {
+  print("\(Date().formatted(.iso8601)) \(message)")
+  fflush(stdout)
+}
+
+func accessToken() throws -> String {
+  let security = Process()
+  security.executableURL = URL(fileURLWithPath: "/usr/bin/security")
+  security.arguments = ["find-generic-password", "-s", "Claude Code-credentials", "-w"]
+  let out = Pipe()
+  security.standardOutput = out
+  security.standardError = FileHandle.nullDevice
+  try security.run()
+  let data = out.fileHandleForReading.readDataToEndOfFile()
+  security.waitUntilExit()
+  guard security.terminationStatus == 0,
+        let json = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
+        let oauth = json["claudeAiOauth"] as? [String: Any],
+        let token = oauth["accessToken"] as? String
+  else { throw FetchError.noToken }
+  if let expiresAt = oauth["expiresAt"] as? Double, Date(timeIntervalSince1970: expiresAt / 1000) < Date() {
+    throw FetchError.expired
+  }
+  return token
+}
+
+let usageEndpoint = "https://api.anthropic.com/api/oauth/usage"
+// Tests point this at a fixture (a file:// URL works). The keychain is read and
+// the token sent only for the real endpoint, so a test never sees the token.
+let usageURL = ProcessInfo.processInfo.environment["CLAUDE_USAGE_URL"] ?? usageEndpoint
+let cacheURL = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask)[0]
+  .appendingPathComponent("claude-usage.json")
+
+/// The raw usage response, which is also what the cache keeps.
+func fetchUsage() async throws -> Data {
+  guard let url = URL(string: usageURL) else { throw FetchError.badResponse }
+  var request = URLRequest(url: url)
+  if usageURL == usageEndpoint {
+    request.setValue("Bearer \(try accessToken())", forHTTPHeaderField: "Authorization")
+    request.setValue("oauth-2025-04-20", forHTTPHeaderField: "anthropic-beta")
+  }
+  request.timeoutInterval = 30
+  let (data, response) = try await URLSession.shared.data(for: request)
+  if let status = (response as? HTTPURLResponse)?.statusCode {
+    if status == 401 { throw FetchError.expired }
+    guard status == 200 else { throw FetchError.http(status) }
+  }
+  return data
+}
+
+func parseLimits(_ data: Data) throws -> [Limit] {
+  guard let json = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
+        let rows = json["limits"] as? [[String: Any]]
+  else { throw FetchError.badResponse }
+  return rows.compactMap { row in
+    guard let kind = row["kind"] as? String, let percent = row["percent"] as? Double else { return nil }
+    let scope = row["scope"] as? [String: Any]
+    let scopeName = ["model", "surface"].lazy
+      .compactMap { (scope?[$0] as? [String: Any])?["display_name"] as? String }.first
+    let title = switch kind {
+    case "session": "Current session"
+    case "weekly_all": "This week"
+    default: scopeName ?? kind
+    }
+    let resetsAt = (row["resets_at"] as? String).flatMap {
+      try? Date($0, strategy: Date.ISO8601FormatStyle(includingFractionalSeconds: true))
+    }
+    return Limit(kind: kind, title: title, percent: percent, resetsAt: resetsAt)
+  }
+}
+
+func resetText(_ date: Date?) -> String {
+  guard let date else { return "" }
+  let time = date.formatted(date: .omitted, time: .shortened)
+  if Calendar.current.isDateInToday(date) { return "Resets at \(time)" }
+  if Calendar.current.isDateInTomorrow(date) { return "Resets tomorrow \(time)" }
+  return "Resets \(date.formatted(.dateTime.weekday(.wide))) \(time)"
+}
+
+// MARK: Menu bar
+
+/// A progress ring filled clockwise from the top. Without a percent (no data or
+/// an error) the whole ring is grey.
+func levelColor(_ percent: Double?) -> NSColor {
+  switch percent {
+  case nil: .systemGray
+  case let p? where p >= 90: .systemRed
+  case let p? where p >= 80: .systemOrange
+  default: .systemBlue
+  }
+}
+
+func circle(_ percent: Double?) -> NSImage {
+  let color = levelColor(percent)
+  let lineWidth: CGFloat = 2.5
+  return NSImage(size: NSSize(width: 16, height: 16), flipped: false) { rect in
+    let center = NSPoint(x: rect.midX, y: rect.midY)
+    let radius = (rect.width - lineWidth) / 2 - 0.5
+    let track = NSBezierPath(ovalIn: NSRect(x: center.x - radius, y: center.y - radius, width: radius * 2, height: radius * 2))
+    track.lineWidth = lineWidth
+    (percent == nil ? color : NSColor.tertiaryLabelColor).setStroke()
+    track.stroke()
+    guard let percent, percent > 0 else { return true }
+    let arc = NSBezierPath()
+    arc.appendArc(withCenter: center, radius: radius, startAngle: 90, endAngle: 90 - 360 * min(percent, 100) / 100, clockwise: true)
+    arc.lineWidth = lineWidth
+    color.setStroke()
+    arc.stroke()
+    return true
+  }
+}
+
+/// A capsule-shaped bar. Drawn by hand because NSLevelIndicator clips its top
+/// edge and squares its corners at this height.
+final class Bar: NSView {
+  var percent = 0.0 { didSet { needsDisplay = true } }
+
+  override func draw(_ dirtyRect: NSRect) {
+    let radius = bounds.height / 2
+    NSColor.quaternaryLabelColor.setFill()
+    NSBezierPath(roundedRect: bounds, xRadius: radius, yRadius: radius).fill()
+    guard percent > 0 else { return }
+    var fill = bounds
+    fill.size.width = max(bounds.height, bounds.width * min(percent, 100) / 100)
+    levelColor(percent).setFill()
+    NSBezierPath(roundedRect: fill, xRadius: radius, yRadius: radius).fill()
+  }
+}
+
+final class LimitRow: NSView {
+  private let title = NSTextField(labelWithString: "")
+  private let used = NSTextField(labelWithString: "")
+  private let reset = NSTextField(labelWithString: "")
+  private let bar = Bar()
+
+  init() {
+    super.init(frame: NSRect(x: 0, y: 0, width: 300, height: 60))
+    title.font = .menuFont(ofSize: 0)
+    title.frame = NSRect(x: 20, y: 38, width: 180, height: 17)
+    used.font = .monospacedDigitSystemFont(ofSize: NSFont.smallSystemFontSize, weight: .regular)
+    used.textColor = .secondaryLabelColor
+    used.alignment = .right
+    used.frame = NSRect(x: 180, y: 38, width: 100, height: 17)
+    bar.frame = NSRect(x: 22, y: 26, width: 256, height: 6)
+    reset.font = .systemFont(ofSize: NSFont.smallSystemFontSize)
+    reset.textColor = .secondaryLabelColor
+    reset.frame = NSRect(x: 20, y: 4, width: 260, height: 16)
+    for view in [title, used, bar, reset] { addSubview(view) }
+  }
+
+  required init?(coder: NSCoder) { fatalError() }
+
+  func show(_ limit: Limit) {
+    title.stringValue = limit.title
+    used.stringValue = "\(Int(limit.percent))% used"
+    bar.percent = limit.percent
+    reset.stringValue = resetText(limit.resetsAt)
+  }
+}
+
+@MainActor
+final class StatusController: NSObject, NSMenuDelegate {
+  private let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
+  private let menu = NSMenu()
+  private let statusLine = NSMenuItem()
+  private let refreshItem = NSMenuItem(title: "Refresh", action: #selector(refreshNow), keyEquivalent: "r")
+  private var rows: [LimitRow] = []
+  private var fetching = false
+  private var lastRequest = Date.distantPast
+
+  override init() {
+    super.init()
+    menu.delegate = self
+    menu.autoenablesItems = false
+    statusLine.isEnabled = false
+    statusLine.title = "Loading…"
+    menu.addItem(.sectionHeader(title: "Claude Limits"))
+    menu.addItem(statusLine)
+    menu.addItem(.separator())
+    refreshItem.target = self
+    menu.addItem(refreshItem)
+    item.menu = menu
+    item.button?.image = circle(nil)
+    let timer = Timer(timeInterval: 300, repeats: true) { [weak self] _ in
+      Task { @MainActor in self?.refresh() }
+    }
+    timer.tolerance = 30
+    RunLoop.main.add(timer, forMode: .common)
+    // The cache shows the last good result at once after a restart, and its
+    // age counts against the request throttle, so restarts cause no 429.
+    if let data = try? Data(contentsOf: cacheURL), let limits = try? parseLimits(data),
+       let saved = try? cacheURL.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate {
+      show(limits, updated: saved)
+      lastRequest = saved
+    }
+    refresh()
+  }
+
+  nonisolated func menuWillOpen(_ menu: NSMenu) {
+    MainActor.assumeIsolated { refresh() }
+  }
+
+  @objc private func refreshNow() { refresh(force: true) }
+
+  /// The endpoint answers 429 to a burst of requests, such as a menu opened
+  /// several times in a row, so automatic refreshes wait 60 s after the last
+  /// request. Refresh from the menu (force) does not.
+  func refresh(force: Bool = false) {
+    guard !fetching, force || Date().timeIntervalSince(lastRequest) >= 60 else { return }
+    fetching = true
+    lastRequest = Date()
+    Task {
+      defer { fetching = false }
+      do {
+        let data = try await fetchUsage()
+        show(try parseLimits(data), updated: Date())
+        try? data.write(to: cacheURL, options: .atomic)
+      } catch {
+        // The last good ring and rows stay visible under the error; only a
+        // missing or expired login makes them meaningless.
+        log("\(error)")
+        if case .noToken = error as? FetchError { item.button?.image = circle(nil) }
+        if case .expired = error as? FetchError { item.button?.image = circle(nil) }
+        statusLine.title = "\(error)"
+      }
+    }
+  }
+
+  private func show(_ limits: [Limit], updated: Date) {
+    let level = limits.filter { ["session", "weekly_all"].contains($0.kind) }.map(\.percent).max()
+    item.button?.image = circle(level)
+    let day: Date.FormatStyle.DateStyle = Calendar.current.isDateInToday(updated) ? .omitted : .abbreviated
+    statusLine.title = "Updated \(updated.formatted(date: day, time: .shortened))"
+    while rows.count < limits.count {
+      let row = LimitRow()
+      let rowItem = NSMenuItem()
+      rowItem.view = row
+      // Rows go above the separator and Refresh at the bottom.
+      menu.insertItem(rowItem, at: menu.numberOfItems - 2)
+      rows.append(row)
+    }
+    for (i, row) in rows.enumerated() {
+      row.enclosingMenuItem?.isHidden = i >= limits.count
+      if i < limits.count { row.show(limits[i]) }
+    }
+  }
+}
+
+// MARK: Main
+
+if CommandLine.arguments.contains("--print") {
+  Task {
+    do {
+      for limit in try parseLimits(try await fetchUsage()) {
+        print("\(limit.title): \(Int(limit.percent))% used. \(resetText(limit.resetsAt))")
+      }
+      exit(0)
+    } catch {
+      print(error)
+      exit(1)
+    }
+  }
+  dispatchMain()
+}
+
+let app = NSApplication.shared
+app.setActivationPolicy(.accessory)
+let controller = MainActor.assumeIsolated { StatusController() }
+signal(SIGINT) { _ in exit(0) }
+signal(SIGTERM) { _ in exit(0) }
+app.run()
