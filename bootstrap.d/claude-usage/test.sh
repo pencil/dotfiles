@@ -29,6 +29,21 @@ if [[ "$actual" != "$expected" ]]; then
   exit 1
 fi
 
+# Weekly limit 4 days into its window at 86 %: the pace runs out on day 4.65.
+# The session limit at 10 % with 1 of 5 hours left does not run out.
+in_utc() { date -u -v"$1" +%Y-%m-%dT%H:%M:%S.000000+00:00; }
+cat > "$tmp/pace.json" <<JSON
+{"limits": [
+  {"kind": "weekly_all", "percent": 86, "resets_at": "$(in_utc +3d)"},
+  {"kind": "session", "percent": 10, "resets_at": "$(in_utc +1H)"}
+]}
+JSON
+actual=$(run "file://$tmp/pace.json")
+if [[ "$(sed -n 1p <<<"$actual")" != *"At this pace it runs out"* || "$(sed -n 2p <<<"$actual")" == *"runs out"* ]]; then
+  printf 'FAIL pace\n%s\n' "$actual" >&2
+  exit 1
+fi
+
 echo '{"limits": "not a list"}' > "$tmp/bad.json"
 if actual=$(run "file://$tmp/bad.json"); then
   echo "FAIL bad response: exited 0" >&2

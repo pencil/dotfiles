@@ -12,7 +12,8 @@
 //
 // The ring fills to the higher of the session and the all-models weekly limit,
 // blue, orange from 80 % and red from 90 %. Model-scoped weekly limits show in
-// the menu only. Usage is fetched every 5 minutes and whenever the menu opens.
+// the menu only. A limit that will run out before its reset at the pace so far
+// gets an orange warning line under its row. Usage is fetched every 5 minutes and whenever the menu opens.
 // There is no Quit: launchd keeps the process alive, and ./dotfiles reloads it.
 //
 // The last good response is cached in ~/Library/Caches/claude-usage.json.
@@ -112,12 +113,34 @@ func parseLimits(_ data: Data) throws -> [Limit] {
   }
 }
 
-func resetText(_ date: Date?) -> String {
-  guard let date else { return "" }
+/// "at 2:00 PM", "tomorrow 2:00 PM" or "Sunday 2:00 PM".
+func when(_ date: Date) -> String {
   let time = date.formatted(date: .omitted, time: .shortened)
-  if Calendar.current.isDateInToday(date) { return "Resets at \(time)" }
-  if Calendar.current.isDateInTomorrow(date) { return "Resets tomorrow \(time)" }
-  return "Resets \(date.formatted(.dateTime.weekday(.wide))) \(time)"
+  if Calendar.current.isDateInToday(date) { return "at \(time)" }
+  if Calendar.current.isDateInTomorrow(date) { return "tomorrow \(time)" }
+  return "\(date.formatted(.dateTime.weekday(.wide))) \(time)"
+}
+
+func resetText(_ date: Date?) -> String {
+  date.map { "Resets \(when($0))" } ?? ""
+}
+
+/// When the limit runs out if usage keeps the average pace of its window so
+/// far, or nil if that is after the reset. The window length is not in the
+/// response: sessions are 5 hours and every other limit is weekly.
+// ponytail: linear average over the whole window, noisy in its first hours.
+func runOut(_ limit: Limit, now: Date = Date()) -> Date? {
+  guard let resetsAt = limit.resetsAt, limit.percent > 0, limit.percent < 100 else { return nil }
+  let window: TimeInterval = limit.kind == "session" ? 5 * 3600 : 7 * 86400
+  let start = resetsAt.addingTimeInterval(-window)
+  let elapsed = now.timeIntervalSince(start)
+  guard elapsed > 0 else { return nil }
+  let date = start.addingTimeInterval(elapsed * 100 / limit.percent)
+  return date < resetsAt ? date : nil
+}
+
+func runOutText(_ limit: Limit) -> String? {
+  runOut(limit).map { "At this pace it runs out \(when($0))" }
 }
 
 // MARK: Menu bar
@@ -176,19 +199,27 @@ final class LimitRow: NSView {
   private let reset = NSTextField(labelWithString: "")
   private let bar = Bar()
 
+  private let warning = NSTextField(labelWithString: "")
+
+  // Top-down, so the warning line grows the row at the bottom.
+  override var isFlipped: Bool { true }
+
   init() {
     super.init(frame: NSRect(x: 0, y: 0, width: 300, height: 60))
     title.font = .menuFont(ofSize: 0)
-    title.frame = NSRect(x: 20, y: 38, width: 180, height: 17)
+    title.frame = NSRect(x: 20, y: 5, width: 180, height: 17)
     used.font = .monospacedDigitSystemFont(ofSize: NSFont.smallSystemFontSize, weight: .regular)
     used.textColor = .secondaryLabelColor
     used.alignment = .right
-    used.frame = NSRect(x: 180, y: 38, width: 100, height: 17)
-    bar.frame = NSRect(x: 22, y: 26, width: 256, height: 6)
+    used.frame = NSRect(x: 180, y: 5, width: 100, height: 17)
+    bar.frame = NSRect(x: 22, y: 28, width: 256, height: 6)
     reset.font = .systemFont(ofSize: NSFont.smallSystemFontSize)
     reset.textColor = .secondaryLabelColor
-    reset.frame = NSRect(x: 20, y: 4, width: 260, height: 16)
-    for view in [title, used, bar, reset] { addSubview(view) }
+    reset.frame = NSRect(x: 20, y: 40, width: 260, height: 16)
+    warning.font = reset.font
+    warning.textColor = .systemOrange
+    warning.frame = NSRect(x: 20, y: 56, width: 260, height: 16)
+    for view in [title, used, bar, reset, warning] { addSubview(view) }
   }
 
   required init?(coder: NSCoder) { fatalError() }
@@ -198,6 +229,10 @@ final class LimitRow: NSView {
     used.stringValue = "\(Int(limit.percent))% used"
     bar.percent = limit.percent
     reset.stringValue = resetText(limit.resetsAt)
+    let text = runOutText(limit)
+    warning.stringValue = text ?? ""
+    warning.isHidden = text == nil
+    setFrameSize(NSSize(width: 300, height: text == nil ? 60 : 76))
   }
 }
 
@@ -295,7 +330,8 @@ if CommandLine.arguments.contains("--print") {
   Task {
     do {
       for limit in try parseLimits(try await fetchUsage()) {
-        print("\(limit.title): \(Int(limit.percent))% used. \(resetText(limit.resetsAt))")
+        let pace = runOutText(limit).map { ". \($0)" } ?? ""
+        print("\(limit.title): \(Int(limit.percent))% used. \(resetText(limit.resetsAt))\(pace)")
       }
       exit(0)
     } catch {
