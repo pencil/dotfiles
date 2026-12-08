@@ -30,7 +30,7 @@ if [[ "$actual" != "$expected" ]]; then
 fi
 
 # Weekly limit 4 days into its window at 86 %: the pace runs out on day 4.65.
-# The session limit at 10 % with 1 of 5 hours left does not run out.
+# The session limit at 10 % with 1 of 5 hours left ends at 12 %.
 in_utc() { date -u -v"$1" +%Y-%m-%dT%H:%M:%S.000000+00:00; }
 cat > "$tmp/pace.json" <<JSON
 {"limits": [
@@ -39,7 +39,8 @@ cat > "$tmp/pace.json" <<JSON
 ]}
 JSON
 actual=$(run "file://$tmp/pace.json")
-if [[ "$(sed -n 1p <<<"$actual")" != *"At this pace it runs out"* || "$(sed -n 2p <<<"$actual")" == *"runs out"* ]]; then
+if [[ "$(sed -n 1p <<<"$actual")" != *"At this pace it runs out"* ||
+      "$(sed -n 2p <<<"$actual")" != *"At this pace 12% used at reset" ]]; then
   printf 'FAIL pace\n%s\n' "$actual" >&2
   exit 1
 fi

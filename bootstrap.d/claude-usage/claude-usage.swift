@@ -12,8 +12,9 @@
 //
 // The ring fills to the higher of the session and the all-models weekly limit,
 // blue, orange from 80 % and red from 90 %. Model-scoped weekly limits show in
-// the menu only. A limit that will run out before its reset at the pace so far
-// gets an orange warning line under its row. Usage is fetched every 5 minutes and whenever the menu opens.
+// the menu only. A line under each row projects the pace so far to the reset:
+// the usage it will reach, or in orange when the limit will run out first.
+// Usage is fetched every 5 minutes and whenever the menu opens.
 // There is no Quit: launchd keeps the process alive, and ./dotfiles reloads it.
 //
 // The last good response is cached in ~/Library/Caches/claude-usage.json.
@@ -125,22 +126,21 @@ func resetText(_ date: Date?) -> String {
   date.map { "Resets \(when($0))" } ?? ""
 }
 
-/// When the limit runs out if usage keeps the average pace of its window so
-/// far, or nil if that is after the reset. The window length is not in the
+/// Where the limit ends up if usage keeps the average pace of its window so
+/// far: when it runs out (warning) or, if it lasts, the percent at the reset.
+/// Nil when there is nothing to project. The window length is not in the
 /// response: sessions are 5 hours and every other limit is weekly.
 // ponytail: linear average over the whole window, noisy in its first hours.
-func runOut(_ limit: Limit, now: Date = Date()) -> Date? {
-  guard let resetsAt = limit.resetsAt, limit.percent > 0, limit.percent < 100 else { return nil }
+func pace(_ limit: Limit, now: Date = Date()) -> (text: String, warning: Bool)? {
+  guard let resetsAt = limit.resetsAt, limit.percent < 100 else { return nil }
   let window: TimeInterval = limit.kind == "session" ? 5 * 3600 : 7 * 86400
   let start = resetsAt.addingTimeInterval(-window)
   let elapsed = now.timeIntervalSince(start)
-  guard elapsed > 0 else { return nil }
-  let date = start.addingTimeInterval(elapsed * 100 / limit.percent)
-  return date < resetsAt ? date : nil
-}
-
-func runOutText(_ limit: Limit) -> String? {
-  runOut(limit).map { "At this pace it runs out \(when($0))" }
+  guard elapsed > 0, elapsed < window else { return nil }
+  let atReset = limit.percent * window / elapsed
+  guard atReset >= 100 else { return ("At this pace \(Int(atReset))% used at reset", false) }
+  let runsOut = start.addingTimeInterval(elapsed * 100 / limit.percent)
+  return ("At this pace it runs out \(when(runsOut))", true)
 }
 
 // MARK: Menu bar
@@ -199,9 +199,9 @@ final class LimitRow: NSView {
   private let reset = NSTextField(labelWithString: "")
   private let bar = Bar()
 
-  private let warning = NSTextField(labelWithString: "")
+  private let projection = NSTextField(labelWithString: "")
 
-  // Top-down, so the warning line grows the row at the bottom.
+  // Top-down, so the projection line grows the row at the bottom.
   override var isFlipped: Bool { true }
 
   init() {
@@ -216,10 +216,9 @@ final class LimitRow: NSView {
     reset.font = .systemFont(ofSize: NSFont.smallSystemFontSize)
     reset.textColor = .secondaryLabelColor
     reset.frame = NSRect(x: 20, y: 40, width: 260, height: 16)
-    warning.font = reset.font
-    warning.textColor = .systemOrange
-    warning.frame = NSRect(x: 20, y: 56, width: 260, height: 16)
-    for view in [title, used, bar, reset, warning] { addSubview(view) }
+    projection.font = reset.font
+    projection.frame = NSRect(x: 20, y: 56, width: 260, height: 16)
+    for view in [title, used, bar, reset, projection] { addSubview(view) }
   }
 
   required init?(coder: NSCoder) { fatalError() }
@@ -229,10 +228,11 @@ final class LimitRow: NSView {
     used.stringValue = "\(Int(limit.percent))% used"
     bar.percent = limit.percent
     reset.stringValue = resetText(limit.resetsAt)
-    let text = runOutText(limit)
-    warning.stringValue = text ?? ""
-    warning.isHidden = text == nil
-    setFrameSize(NSSize(width: 300, height: text == nil ? 60 : 76))
+    let projected = pace(limit)
+    projection.stringValue = projected?.text ?? ""
+    projection.textColor = projected?.warning == true ? .systemOrange : .secondaryLabelColor
+    projection.isHidden = projected == nil
+    setFrameSize(NSSize(width: 300, height: projected == nil ? 60 : 76))
   }
 }
 
@@ -330,8 +330,8 @@ if CommandLine.arguments.contains("--print") {
   Task {
     do {
       for limit in try parseLimits(try await fetchUsage()) {
-        let pace = runOutText(limit).map { ". \($0)" } ?? ""
-        print("\(limit.title): \(Int(limit.percent))% used. \(resetText(limit.resetsAt))\(pace)")
+        let projected = pace(limit).map { ". \($0.text)" } ?? ""
+        print("\(limit.title): \(Int(limit.percent))% used. \(resetText(limit.resetsAt))\(projected)")
       }
       exit(0)
     } catch {
