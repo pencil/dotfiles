@@ -154,23 +154,35 @@ func resetText(_ date: Date?) -> String {
   date.map { "Resets \(when($0))" } ?? ""
 }
 
-/// Where the limit ends up if usage keeps the average pace of its window so
-/// far: when it runs out (warning) or, if it lasts, the percent at the reset.
-/// Nil when there is nothing to project. The window length is not in the
+/// The limit's window: its start and length. The window length is not in the
 /// response: sessions are 5 hours, usage credits a calendar month and every
 /// other limit is weekly.
-// ponytail: linear average over the whole window, noisy in its first hours.
-func pace(_ limit: Limit, now: Date = Date()) -> (text: String, warning: Bool)? {
-  guard let resetsAt = limit.resetsAt, limit.percent < 100 else { return nil }
+func window(_ limit: Limit) -> (start: Date, length: TimeInterval)? {
+  guard let resetsAt = limit.resetsAt else { return nil }
   let start = switch limit.kind {
   case "session": resetsAt.addingTimeInterval(-5 * 3600)
   case "credits": Calendar.current.date(byAdding: .month, value: -1, to: resetsAt) ?? resetsAt
   default: resetsAt.addingTimeInterval(-7 * 86400)
   }
-  let window = resetsAt.timeIntervalSince(start)
-  let elapsed = now.timeIntervalSince(start)
-  guard elapsed > 0, elapsed < window else { return nil }
-  let atReset = limit.percent * window / elapsed
+  return (start, resetsAt.timeIntervalSince(start))
+}
+
+/// The share of the window that has passed, 0 to 1. Nil outside the window.
+func elapsedFraction(_ limit: Limit, now: Date = Date()) -> Double? {
+  guard let (start, length) = window(limit) else { return nil }
+  let fraction = now.timeIntervalSince(start) / length
+  return fraction > 0 && fraction < 1 ? fraction : nil
+}
+
+/// Where the limit ends up if usage keeps the average pace of its window so
+/// far: when it runs out (warning) or, if it lasts, the percent at the reset.
+/// Nil when there is nothing to project.
+// ponytail: linear average over the whole window, noisy in its first hours.
+func pace(_ limit: Limit, now: Date = Date()) -> (text: String, warning: Bool)? {
+  guard limit.percent < 100, let (start, length) = window(limit),
+        let fraction = elapsedFraction(limit, now: now) else { return nil }
+  let elapsed = fraction * length
+  let atReset = limit.percent / fraction
   guard atReset >= 100 else { return ("At this pace \(Int(atReset))% used at reset", false) }
   let runsOut = start.addingTimeInterval(elapsed * 100 / limit.percent)
   return ("At this pace it runs out \(when(runsOut))", true)
@@ -209,20 +221,28 @@ func circle(_ percent: Double?) -> NSImage {
   }
 }
 
-/// A capsule-shaped bar. Drawn by hand because NSLevelIndicator clips its top
-/// edge and squares its corners at this height.
+/// A capsule-shaped bar, with a tick for how much of the window has passed:
+/// a fill left of the tick is ahead of an even pace. Drawn by hand because
+/// NSLevelIndicator clips its top edge and squares its corners at this height.
+/// The view is taller than the capsule so the tick can stand out above and below.
 final class Bar: NSView {
   var percent = 0.0 { didSet { needsDisplay = true } }
+  var elapsed: Double? { didSet { needsDisplay = true } }
 
   override func draw(_ dirtyRect: NSRect) {
-    let radius = bounds.height / 2
+    let capsule = bounds.insetBy(dx: 1, dy: (bounds.height - 6) / 2)
+    let radius = capsule.height / 2
     NSColor.quaternaryLabelColor.setFill()
-    NSBezierPath(roundedRect: bounds, xRadius: radius, yRadius: radius).fill()
-    guard percent > 0 else { return }
-    var fill = bounds
-    fill.size.width = max(bounds.height, bounds.width * min(percent, 100) / 100)
-    levelColor(percent).setFill()
-    NSBezierPath(roundedRect: fill, xRadius: radius, yRadius: radius).fill()
+    NSBezierPath(roundedRect: capsule, xRadius: radius, yRadius: radius).fill()
+    if percent > 0 {
+      var fill = capsule
+      fill.size.width = max(capsule.height, capsule.width * min(percent, 100) / 100)
+      levelColor(percent).setFill()
+      NSBezierPath(roundedRect: fill, xRadius: radius, yRadius: radius).fill()
+    }
+    guard let elapsed else { return }
+    NSColor.labelColor.setFill()
+    NSRect(x: capsule.minX + capsule.width * elapsed - 1, y: bounds.minY, width: 2, height: bounds.height).fill()
   }
 }
 
@@ -245,7 +265,7 @@ final class LimitRow: NSView {
     used.textColor = .secondaryLabelColor
     used.alignment = .right
     used.frame = NSRect(x: 180, y: 5, width: 100, height: 17)
-    bar.frame = NSRect(x: 22, y: 28, width: 256, height: 6)
+    bar.frame = NSRect(x: 21, y: 25, width: 258, height: 12)
     reset.font = .systemFont(ofSize: NSFont.smallSystemFontSize)
     reset.textColor = .secondaryLabelColor
     reset.frame = NSRect(x: 20, y: 40, width: 260, height: 16)
@@ -260,6 +280,7 @@ final class LimitRow: NSView {
     title.stringValue = limit.title
     used.stringValue = "\(Int(limit.percent))% used"
     bar.percent = limit.percent
+    bar.elapsed = elapsedFraction(limit)
     reset.stringValue = limit.note
     let projected = pace(limit)
     projection.stringValue = projected?.text ?? ""
