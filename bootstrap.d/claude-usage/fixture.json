@@ -9,5 +9,8 @@
      "resets_at": "2030-01-06T08:00:00.571777+00:00",
      "scope": {"model": {"id": null, "display_name": "Fable"}, "surface": null}},
     {"kind": "unknown_without_percent", "percent": null, "resets_at": null}
-  ]
+  ],
+  "spend": {"enabled": true, "percent": 4,
+    "used": {"amount_minor": 30373, "currency": "USD", "exponent": 2},
+    "limit": {"amount_minor": 700000, "currency": "USD", "exponent": 2}}
 }

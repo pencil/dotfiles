@@ -28,6 +28,10 @@ struct Limit {
   let title: String
   let percent: Double
   let resetsAt: Date?
+  /// Goes before the reset time on the same line.
+  var detail: String? = nil
+
+  var note: String { [detail, resetText(resetsAt)].compactMap { $0 }.filter { !$0.isEmpty }.joined(separator: " · ") }
 }
 
 enum FetchError: Error, CustomStringConvertible {
@@ -97,7 +101,7 @@ func parseLimits(_ data: Data) throws -> [Limit] {
   guard let json = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
         let rows = json["limits"] as? [[String: Any]]
   else { throw FetchError.badResponse }
-  return rows.compactMap { row in
+  return rows.compactMap { row -> Limit? in
     guard let kind = row["kind"] as? String, let percent = row["percent"] as? Double else { return nil }
     let scope = row["scope"] as? [String: Any]
     let scopeName = ["model", "surface"].lazy
@@ -111,11 +115,35 @@ func parseLimits(_ data: Data) throws -> [Limit] {
       try? Date($0, strategy: Date.ISO8601FormatStyle(includingFractionalSeconds: true))
     }
     return Limit(kind: kind, title: title, percent: percent, resetsAt: resetsAt)
-  }
+  } + [usageCredits(json["spend"] as? [String: Any])].compactMap { $0 }
 }
 
-/// "at 2:00 PM", "tomorrow 2:00 PM" or "Sunday 2:00 PM".
+/// The usage credits that pay for use past the plan limits, as a row with the
+/// amount spent. Nil when credits are off or uncapped. The response has no
+/// reset time; credits reset at the start of each month.
+// ponytail: local midnight on the 1st; switch to a UTC calendar if claude.ai disagrees.
+func usageCredits(_ spend: [String: Any]?) -> Limit? {
+  func money(_ key: String) -> String? {
+    guard let amount = spend?[key] as? [String: Any],
+          let minor = amount["amount_minor"] as? Double,
+          let currency = amount["currency"] as? String
+    else { return nil }
+    let value = minor / pow(10, amount["exponent"] as? Double ?? 2)
+    return value.formatted(.currency(code: currency))
+  }
+  guard spend?["enabled"] as? Bool == true, let percent = spend?["percent"] as? Double,
+        let used = money("used"), let limit = money("limit")
+  else { return nil }
+  let calendar = Calendar.current
+  let monthStart = calendar.date(from: calendar.dateComponents([.year, .month], from: Date()))
+  let resetsAt = monthStart.flatMap { calendar.date(byAdding: .month, value: 1, to: $0) }
+  return Limit(kind: "credits", title: "Usage credits", percent: percent, resetsAt: resetsAt,
+               detail: "\(used) of \(limit) spent")
+}
+
+/// "at 2:00 PM", "tomorrow 2:00 PM", "Sunday 2:00 PM" or, from a week out, "Jan 1".
 func when(_ date: Date) -> String {
+  if date.timeIntervalSinceNow > 6 * 86400 { return date.formatted(.dateTime.month(.abbreviated).day()) }
   let time = date.formatted(date: .omitted, time: .shortened)
   if Calendar.current.isDateInToday(date) { return "at \(time)" }
   if Calendar.current.isDateInTomorrow(date) { return "tomorrow \(time)" }
@@ -129,12 +157,17 @@ func resetText(_ date: Date?) -> String {
 /// Where the limit ends up if usage keeps the average pace of its window so
 /// far: when it runs out (warning) or, if it lasts, the percent at the reset.
 /// Nil when there is nothing to project. The window length is not in the
-/// response: sessions are 5 hours and every other limit is weekly.
+/// response: sessions are 5 hours, usage credits a calendar month and every
+/// other limit is weekly.
 // ponytail: linear average over the whole window, noisy in its first hours.
 func pace(_ limit: Limit, now: Date = Date()) -> (text: String, warning: Bool)? {
   guard let resetsAt = limit.resetsAt, limit.percent < 100 else { return nil }
-  let window: TimeInterval = limit.kind == "session" ? 5 * 3600 : 7 * 86400
-  let start = resetsAt.addingTimeInterval(-window)
+  let start = switch limit.kind {
+  case "session": resetsAt.addingTimeInterval(-5 * 3600)
+  case "credits": Calendar.current.date(byAdding: .month, value: -1, to: resetsAt) ?? resetsAt
+  default: resetsAt.addingTimeInterval(-7 * 86400)
+  }
+  let window = resetsAt.timeIntervalSince(start)
   let elapsed = now.timeIntervalSince(start)
   guard elapsed > 0, elapsed < window else { return nil }
   let atReset = limit.percent * window / elapsed
@@ -227,7 +260,7 @@ final class LimitRow: NSView {
     title.stringValue = limit.title
     used.stringValue = "\(Int(limit.percent))% used"
     bar.percent = limit.percent
-    reset.stringValue = resetText(limit.resetsAt)
+    reset.stringValue = limit.note
     let projected = pace(limit)
     projection.stringValue = projected?.text ?? ""
     projection.textColor = projected?.warning == true ? .systemOrange : .secondaryLabelColor
@@ -331,7 +364,7 @@ if CommandLine.arguments.contains("--print") {
     do {
       for limit in try parseLimits(try await fetchUsage()) {
         let projected = pace(limit).map { ". \($0.text)" } ?? ""
-        print("\(limit.title): \(Int(limit.percent))% used. \(resetText(limit.resetsAt))\(projected)")
+        print("\(limit.title): \(Int(limit.percent))% used. \(limit.note)\(projected)")
       }
       exit(0)
     } catch {

@@ -20,11 +20,13 @@ run() {
   return "$status"
 }
 
-expected="Current session: 40% used. Resets Tuesday 2:00 PM
-This week: 86% used. Resets Sunday 8:00 AM
-Fable: 37% used. Resets Sunday 8:00 AM"
+expected="Current session: 40% used. Resets Jan 1
+This week: 86% used. Resets Jan 6
+Fable: 37% used. Resets Jan 6"
+# Credits reset on the 1st of next month, so their line depends on today.
+credits="Usage credits: 4% used. \$303.73 of \$7,000.00 spent · Resets "
 actual=$(run "file://$here/fixture.json")
-if [[ "$actual" != "$expected" ]]; then
+if [[ "$(sed -n 1,3p <<<"$actual")" != "$expected" || "$(sed -n 4p <<<"$actual")" != "$credits"* ]]; then
   printf 'FAIL fixture\n--- expected\n%s\n--- actual\n%s\n' "$expected" "$actual" >&2
   exit 1
 fi
@@ -44,6 +46,15 @@ if [[ "$(sed -n 1p <<<"$actual")" != *"At this pace it runs out"* ||
   printf 'FAIL pace\n%s\n' "$actual" >&2
   exit 1
 fi
+
+# An individual plan with usage credits off: no credits row.
+cat > "$tmp/no-credits.json" <<'JSON'
+{"limits": [{"kind": "session", "percent": 35, "resets_at": null}],
+ "spend": {"used": {"amount_minor": 0, "currency": "USD", "exponent": 2},
+           "limit": null, "percent": 0, "enabled": false}}
+JSON
+actual=$(run "file://$tmp/no-credits.json")
+[[ "$actual" == "Current session: 35% used. " ]] || { printf 'FAIL no credits\n%s\n' "$actual" >&2; exit 1; }
 
 echo '{"limits": "not a list"}' > "$tmp/bad.json"
 if actual=$(run "file://$tmp/bad.json"); then
