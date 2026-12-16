@@ -6,9 +6,8 @@
 // /usr/bin/security because Claude Code reads it the same way, so that tool is
 // already on the keychain item's access list and there is no prompt.
 //
-// It never refreshes or writes the token: a refresh rotates the refresh token,
-// and a race with Claude Code would log Claude Code out. An expired token turns
-// the ring grey until Claude Code runs again and refreshes it.
+// Only Claude Code may rotate its refresh token. The menu can start Claude
+// without a prompt and wait for it to publish a fresh login in the keychain.
 //
 // The ring fills to the higher of the session and the all-models weekly limit,
 // blue, orange from 80 % and red from 90 %. Model-scoped weekly limits show in
@@ -80,12 +79,83 @@ let usageURL = ProcessInfo.processInfo.environment["CLAUDE_USAGE_URL"] ?? usageE
 let cacheURL = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask)[0]
   .appendingPathComponent("claude-usage.json")
 
+func recoverLogin(rejected: String?) async throws -> String {
+  let home = FileManager.default.homeDirectoryForCurrentUser
+  let paths = [home.path + "/.local/bin", "/opt/homebrew/bin", "/usr/local/bin"]
+  guard let cli = paths.map({ $0 + "/claude" }).first(where: FileManager.default.isExecutableFile)
+  else { throw FetchError.expired }
+
+  let process = Process()
+  process.executableURL = URL(fileURLWithPath: cli)
+  process.currentDirectoryURL = home.appendingPathComponent(".dotfiles")
+  var env = ProcessInfo.processInfo.environment
+  env["PATH"] = (paths + [env["PATH"] ?? "/usr/bin:/bin"]).joined(separator: ":")
+  env["TERM"] = "xterm-256color"
+  process.environment = env
+  log("Starting Claude Code to refresh login")
+  guard let token = try? await waitForLogin(process: process, rejected: rejected)
+  else { throw FetchError.expired }
+  log("Claude Code refreshed login")
+  return token
+}
+
+// Claude selects interactive startup only on a terminal. Drain its display
+// without logging session contents or sending any input.
+func waitForLogin(process: Process, rejected: String?, timeout: Duration = .seconds(30),
+                  readToken: () throws -> String = accessToken) async throws -> String {
+  var master: Int32 = -1, slave: Int32 = -1
+  var size = winsize(ws_row: 30, ws_col: 100, ws_xpixel: 0, ws_ypixel: 0)
+  guard openpty(&master, &slave, nil, nil, &size) == 0 else { throw FetchError.expired }
+  let display = FileHandle(fileDescriptor: master, closeOnDealloc: true)
+  let terminal = FileHandle(fileDescriptor: slave, closeOnDealloc: true)
+  display.readabilityHandler = { handle in
+    if handle.availableData.isEmpty { handle.readabilityHandler = nil }
+  }
+  defer { display.readabilityHandler = nil }
+  process.standardInput = terminal
+  process.standardOutput = terminal
+  process.standardError = terminal
+  try process.run()
+  try? terminal.close()
+
+  let deadline = ContinuousClock.now + timeout
+  var fresh: String?
+  repeat {
+    try? await Task.sleep(for: .seconds(1))
+    if let token = try? readToken(), token != rejected {
+      fresh = token
+      break
+    }
+  } while process.isRunning && ContinuousClock.now < deadline && !Task.isCancelled
+
+  if process.isRunning {
+    process.terminate()
+    try? await Task.sleep(for: .seconds(1))
+    if process.isRunning { kill(process.processIdentifier, SIGKILL) }
+  }
+  process.waitUntilExit()
+  guard let fresh else { throw FetchError.expired }
+  return fresh
+}
+
 /// The raw usage response, which is also what the cache keeps.
-func fetchUsage() async throws -> Data {
+func fetchUsage(recover: Bool = false) async throws -> Data {
+  guard usageURL == usageEndpoint else { return try await requestUsage(token: nil) }
+  var rejected: String?
+  do {
+    rejected = try accessToken()
+    return try await requestUsage(token: rejected)
+  } catch FetchError.expired where recover {
+    let fresh = try await recoverLogin(rejected: rejected)
+    return try await requestUsage(token: fresh)
+  }
+}
+
+func requestUsage(token: String?) async throws -> Data {
   guard let url = URL(string: usageURL) else { throw FetchError.badResponse }
   var request = URLRequest(url: url)
-  if usageURL == usageEndpoint {
-    request.setValue("Bearer \(try accessToken())", forHTTPHeaderField: "Authorization")
+  if usageURL == usageEndpoint, let token {
+    request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
     request.setValue("oauth-2025-04-20", forHTTPHeaderField: "anthropic-beta")
   }
   request.timeoutInterval = 30
@@ -295,6 +365,7 @@ final class StatusController: NSObject, NSMenuDelegate {
   private let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
   private let menu = NSMenu()
   private let statusLine = NSMenuItem()
+  private var nextRecovery = Date.distantPast
   private let refreshItem = NSMenuItem(title: "Refresh", action: #selector(refreshNow), keyEquivalent: "r")
   private var rows: [LimitRow] = []
   private var fetching = false
@@ -344,15 +415,17 @@ final class StatusController: NSObject, NSMenuDelegate {
     Task {
       defer { fetching = false }
       do {
-        let data = try await fetchUsage()
+        let data = try await fetchUsage(recover: Date() >= nextRecovery)
+        nextRecovery = .distantPast
         show(try parseLimits(data), updated: Date())
         try? data.write(to: cacheURL, options: .atomic)
       } catch {
-        // The last good ring and rows stay visible under the error; only a
-        // missing or expired login makes them meaningless.
+        // Keep polling for a manual login during the automatic startup cooldown.
+        if case .expired = error as? FetchError, Date() >= nextRecovery {
+          nextRecovery = Date().addingTimeInterval(30 * 60)
+        }
         log("\(error)")
         if case .noToken = error as? FetchError { item.button?.image = circle(nil) }
-        if case .expired = error as? FetchError { item.button?.image = circle(nil) }
         statusLine.title = "\(error)"
       }
     }
