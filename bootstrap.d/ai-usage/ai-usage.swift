@@ -378,16 +378,17 @@ func elapsedFraction(_ limit: Limit, now: Date = Date()) -> Double? {
 
 /// Where the limit ends up if usage keeps the average pace of its window so
 /// far: when it runs out (warning) or, if it lasts, the percent at the reset.
+/// runsOut is the share of the window, 0 to 1, at which it runs out.
 /// Nil when there is nothing to project.
 // ponytail: linear average over the whole window, noisy in its first hours.
-func pace(_ limit: Limit, now: Date = Date()) -> (text: String, warning: Bool)? {
+func pace(_ limit: Limit, now: Date = Date()) -> (text: String, warning: Bool, runsOut: Double?)? {
   guard limit.percent < 100, let (start, length) = window(limit),
         let fraction = elapsedFraction(limit, now: now) else { return nil }
-  let elapsed = fraction * length
   let atReset = limit.percent / fraction
-  guard atReset >= 100 else { return ("At this pace \(Int(atReset))% used at reset", false) }
-  let runsOut = start.addingTimeInterval(elapsed * 100 / limit.percent)
-  return ("At this pace it runs out \(when(runsOut))", true)
+  guard atReset >= 100 else { return ("At this pace \(Int(atReset))% used at reset", false, nil) }
+  let runsOutFraction = fraction * 100 / limit.percent
+  let runsOut = start.addingTimeInterval(runsOutFraction * length)
+  return ("At this pace it runs out \(when(runsOut))", true, runsOutFraction)
 }
 
 // MARK: Menu bar
@@ -433,12 +434,14 @@ func rings(_ levels: [Double?]) -> NSImage {
 }
 
 /// A capsule-shaped bar, with a tick for how much of the window has passed:
-/// a fill left of the tick is ahead of an even pace. Drawn by hand because
+/// a fill left of the tick is ahead of an even pace. An orange dashed tick
+/// marks when the limit runs out at the pace so far, if that is before the reset. Drawn by hand because
 /// NSLevelIndicator clips its top edge and squares its corners at this height.
 /// The view is taller than the capsule so the tick can stand out above and below.
 final class Bar: NSView {
   var percent = 0.0 { didSet { needsDisplay = true } }
   var elapsed: Double? { didSet { needsDisplay = true } }
+  var runsOut: Double? { didSet { needsDisplay = true } }
 
   override func draw(_ dirtyRect: NSRect) {
     let capsule = bounds.insetBy(dx: 1, dy: (bounds.height - 6) / 2)
@@ -451,9 +454,19 @@ final class Bar: NSView {
       levelColor(percent).setFill()
       NSBezierPath(roundedRect: fill, xRadius: radius, yRadius: radius).fill()
     }
-    guard let elapsed else { return }
-    NSColor.labelColor.setFill()
-    NSRect(x: capsule.minX + capsule.width * elapsed - 1, y: bounds.minY, width: 2, height: bounds.height).fill()
+    if let elapsed {
+      NSColor.labelColor.setFill()
+      NSRect(x: capsule.minX + capsule.width * elapsed - 1, y: bounds.minY, width: 2, height: bounds.height).fill()
+    }
+    guard let runsOut else { return }
+    let x = capsule.minX + capsule.width * runsOut
+    let dashes = NSBezierPath()
+    dashes.move(to: NSPoint(x: x, y: bounds.minY))
+    dashes.line(to: NSPoint(x: x, y: bounds.maxY))
+    dashes.lineWidth = 2
+    dashes.setLineDash([2, 1.5], count: 2, phase: 0)
+    NSColor.systemOrange.setStroke()
+    dashes.stroke()
   }
 }
 
@@ -502,6 +515,7 @@ final class LimitRow: NSView {
     bar.elapsed = elapsedFraction(limit)
     reset.stringValue = limit.note
     let projected = pace(limit)
+    bar.runsOut = projected?.runsOut
     projection.stringValue = projected?.text ?? ""
     projection.textColor = projected?.warning == true ? .systemOrange : .secondaryLabelColor
     projection.isHidden = projected == nil
