@@ -1,0 +1,10 @@
+{
+  "rateLimitsByLimitId": {
+    "codex_sol": {"limitId": "codex_sol", "limitName": "GPT-6.2 Sol", "secondary": null,
+      "primary": {"usedPercent": 5, "windowDurationMins": 10080, "resetsAt": 1893916800}},
+    "codex": {"limitId": "codex", "limitName": null, "planType": "pro",
+      "primary": {"usedPercent": 12, "windowDurationMins": 300, "resetsAt": 1893506400},
+      "secondary": {"usedPercent": 64, "windowDurationMins": 10080, "resetsAt": 1893916800},
+      "credits": {"hasCredits": true, "unlimited": false, "balance": "1250"}}
+  }
+}
